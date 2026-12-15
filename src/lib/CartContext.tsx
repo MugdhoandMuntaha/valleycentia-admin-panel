@@ -162,7 +162,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
             if (existing) {
                 return prev.map((i) =>
                     (i.size ? `${i.id}-${i.size}` : i.id) === key
-                        ? { ...i, quantity: Math.min(i.quantity + quantity, 10) }
+                        ? { ...i, quantity: i.quantity + quantity }
                         : i
                 );
             }
@@ -192,7 +192,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
             const key = size ? `${id}-${size}` : id;
             return prev.map((i) =>
                 (i.size ? `${i.id}-${i.size}` : i.id) === key
-                    ? { ...i, quantity: Math.min(quantity, 10) }
+                    ? { ...i, quantity: Math.max(1, quantity) }
                     : i
             );
         });
