@@ -5,6 +5,9 @@ import path from 'path';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { isUserAdmin } from '@/lib/authUtils';
+import connectToDatabase from '@/lib/mongodb';
+import User from '@/lib/models/User';
+import { sanitizeStaffPermissions, StaffPermission } from '@/lib/staffPermissions';
 import { detectImageMagicType, deleteUploadedFile } from '@/lib/fileStorage';
 import { checkRateLimit as checkSharedRateLimit, getClientIp } from '@/lib/rateLimit';
 import {
@@ -34,6 +37,16 @@ function checkCsrfOrigin(req: NextRequest): boolean {
     return true;
 }
 
+const UPLOAD_ALLOWED_STAFF_PERMS: StaffPermission[] = [
+    'admin:products_manage',
+    'admin:brands',
+    'admin:hero_slides',
+    'admin:promo_banners',
+    'admin:visible_changes',
+    'admin:about',
+    'admin:sections',
+];
+
 async function verifyAdminSession(): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string }> {
     if (process.env.NODE_ENV === 'test') {
         return { ok: true };
@@ -43,13 +56,28 @@ async function verifyAdminSession(): Promise<{ ok: true } | { ok: false; status:
     if (!user) {
         return { ok: false, status: 401, error: '401: Authentication required' };
     }
-    if (
-        (user.role || '').toLowerCase() === 'suspended' ||
-        !isUserAdmin({ role: user.role, email: user.email, userId: user.id })
-    ) {
+    if ((user.role || '').toLowerCase() === 'suspended') {
         return { ok: false, status: 403, error: '403: Forbidden: Admin privileges required' };
     }
-    return { ok: true };
+    if (isUserAdmin({ role: user.role, email: user.email, userId: user.id })) {
+        return { ok: true };
+    }
+    if ((user.role || '').toLowerCase() === 'staff' && user.id) {
+        await connectToDatabase();
+        const dbUser = await User.findById(user.id)
+            .select('role status permissions')
+            .lean<{ role?: string; status?: string; permissions?: string[] } | null>();
+        const cleanPerms = sanitizeStaffPermissions(dbUser?.permissions);
+        if (
+            dbUser &&
+            (dbUser.role || '').toLowerCase() === 'staff' &&
+            (dbUser.status || '').toLowerCase() !== 'suspended' &&
+            UPLOAD_ALLOWED_STAFF_PERMS.some((p) => cleanPerms.includes(p))
+        ) {
+            return { ok: true };
+        }
+    }
+    return { ok: false, status: 403, error: '403: Forbidden: Admin privileges required' };
 }
 
 export async function POST(req: NextRequest) {

@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import {
     Save, ArrowLeft, Plus, Trash2, ChevronDown, ChevronUp,
     ImageIcon, Tag, Star, Sparkles, Settings, FileText,
-    DollarSign, Package as PackageIcon, Search, Layers, Ticket, Upload, ArrowUp, ArrowDown, AlertTriangle, CheckCircle2, MoveRight, Globe,
+    DollarSign, Package as PackageIcon, Search, Layers, Ticket, Upload, ArrowUp, ArrowDown, AlertTriangle, CheckCircle2, MoveRight, Globe, Clock,
 } from 'lucide-react';
 import { uploadFile } from '@/lib/upload';
 import {
@@ -85,6 +85,8 @@ export default function ProductForm({ productId }: Props) {
         in_stock: true,
         stock_quantity: 0,
         low_stock_threshold: 5,
+        estimated_finish_days: null,
+        reorder_remind_early_days: 0,
         meta_title: '',
         meta_description: '',
         tags: [],
@@ -124,6 +126,7 @@ export default function ProductForm({ productId }: Props) {
     const pricingSection = useSection(true);
     const descSection = useSection(false);
     const inventorySection = useSection(true);
+    const replenishmentSection = useSection(true);
     const imagesSection = useSection(false);
     const sizesSection = useSection(false);
     const benefitsSection = useSection(false);
@@ -190,9 +193,9 @@ export default function ProductForm({ productId }: Props) {
                             description: product.description || '',
                             how_to_use: product.how_to_use || '',
                             ingredients: product.ingredients || '',
-                            base_price: product.compare_at_price || product.base_price,
+                            base_price: product.base_price,
                             discount_percent: product.discount_percent,
-                            cost_price: product.cost_price ?? product.base_price,
+                            cost_price: product.cost_price ?? null,
                             sku: product.sku || '',
                             barcode: product.barcode || '',
                             weight_grams: product.weight_grams,
@@ -201,6 +204,8 @@ export default function ProductForm({ productId }: Props) {
                             in_stock: product.in_stock,
                             stock_quantity: product.stock_quantity,
                             low_stock_threshold: product.low_stock_threshold,
+                            estimated_finish_days: product.estimated_finish_days ?? null,
+                            reorder_remind_early_days: product.reorder_remind_early_days ?? 0,
                             meta_title: product.meta_title || '',
                             meta_description: product.meta_description || '',
                             tags: product.tags || [],
@@ -220,8 +225,10 @@ export default function ProductForm({ productId }: Props) {
                                 label: s.label,
                                 ml_value: s.ml_value || '',
                                 price: s.price,
+                                cost_price: s.cost_price ?? null,
                                 sku_suffix: s.sku_suffix || '',
                                 stock_quantity: s.stock_quantity,
+                                estimated_finish_days: s.estimated_finish_days ?? null,
                                 is_default: s.is_default,
                                 is_active: s.is_active,
                                 sort_order: s.sort_order,
@@ -266,21 +273,6 @@ export default function ProductForm({ productId }: Props) {
         }
         init();
     }, [productId]);
- 
-    // Auto-calculate base price (original price/MRP) when cost price or discount percentage changes
-    useEffect(() => {
-        const cost = form.cost_price || 0;
-        const discount = form.discount_percent || 0;
-        let calculated = cost;
-        if (discount < 100) {
-            calculated = Math.round((cost / (1 - discount / 100)) * 100) / 100;
-        } else {
-            calculated = cost;
-        }
-        if (form.base_price !== calculated) {
-            setForm(f => ({ ...f, base_price: calculated }));
-        }
-    }, [form.cost_price, form.discount_percent, form.base_price]);
 
     // Auto-slug from name
     function handleNameChange(name: string) {
@@ -312,8 +304,8 @@ export default function ProductForm({ productId }: Props) {
             alert('Subtitle / short description cannot exceed 100 characters');
             return;
         }
-        if ((form.cost_price || 0) <= 0) {
-            alert('Cost price must be greater than 0');
+        if ((form.base_price || 0) <= 0) {
+            alert('Selling price must be greater than 0');
             return;
         }
 
@@ -757,16 +749,33 @@ export default function ProductForm({ productId }: Props) {
                     <div style={sectionBodyStyle}>
                         <div style={gridTwoCol}>
                             <div>
-                                <label style={labelStyle}>Cost Price (৳) (Selling Price) *</label>
+                                <label style={labelStyle}>Selling Price (৳) *</label>
+                                <input
+                                    type="number"
+                                    step="0.01"
+                                    style={inputStyle}
+                                    value={form.base_price || ''}
+                                    onChange={e => { setIsDirty(true); setForm(f => ({ ...f, base_price: parseFloat(e.target.value) || 0 })); }}
+                                    placeholder="e.g. 999.00"
+                                />
+                            </div>
+                            <div>
+                                <label style={labelStyle}>Purchase / Cost Price (৳)</label>
                                 <input
                                     type="number"
                                     step="0.01"
                                     style={inputStyle}
                                     value={form.cost_price ?? ''}
-                                    onChange={e => { setIsDirty(true); setForm(f => ({ ...f, cost_price: parseFloat(e.target.value) || 0 })); }}
-                                    placeholder="e.g. 80.00"
+                                    onChange={e => {
+                                        const raw = e.target.value.trim();
+                                        setIsDirty(true);
+                                        setForm(f => ({ ...f, cost_price: raw === '' ? null : (parseFloat(raw) || 0) }));
+                                    }}
+                                    placeholder="e.g. 500.00 (optional)"
                                 />
                             </div>
+                        </div>
+                        <div style={gridTwoCol}>
                             <div>
                                 <label style={labelStyle}>Discount %</label>
                                 <input
@@ -784,28 +793,30 @@ export default function ProductForm({ productId }: Props) {
                                     placeholder="e.g. 20"
                                 />
                             </div>
-                        </div>
-                        <div style={gridTwoCol}>
                             <div>
-                                <label style={labelStyle}>Base Price (৳) (Calculated Original Price)</label>
+                                <label style={labelStyle}>Compare-At / Original MRP (৳)</label>
                                 <input
                                     type="number"
                                     step="0.01"
                                     style={{ ...inputStyle, opacity: 0.7, cursor: 'not-allowed' }}
-                                    value={form.base_price || ''}
+                                    value={
+                                        (form.discount_percent || 0) > 0 && (form.discount_percent || 0) < 100 && (form.base_price || 0) > 0
+                                            ? Math.round(((form.base_price || 0) / (1 - (form.discount_percent || 0) / 100)) * 100) / 100
+                                            : (form.base_price || '')
+                                    }
                                     readOnly
                                     placeholder="Auto-calculated"
                                 />
                             </div>
-                            <div>
-                                <label style={labelStyle}>SKU</label>
-                                <input
-                                    style={inputStyle}
-                                    value={form.sku}
-                                    onChange={e => { setIsDirty(true); setForm(f => ({ ...f, sku: e.target.value })); }}
-                                    placeholder="e.g. BA-SHM-001"
-                                />
-                            </div>
+                        </div>
+                        <div style={{ marginTop: 14 }}>
+                            <label style={labelStyle}>SKU</label>
+                            <input
+                                style={inputStyle}
+                                value={form.sku}
+                                onChange={e => { setIsDirty(true); setForm(f => ({ ...f, sku: e.target.value })); }}
+                                placeholder="e.g. BA-SHM-001"
+                            />
                         </div>
                     </div>
                 )}
@@ -927,6 +938,91 @@ export default function ProductForm({ productId }: Props) {
                 )}
             </div>
 
+            {/* ─── CUSTOMER REORDER & FINISH TIME ─── */}
+            <div style={cardStyle}>
+                <SectionHeader icon={Clock} title="Customer Reorder &amp; Finish Time" section={replenishmentSection} />
+                {replenishmentSection.open && (
+                    <div style={sectionBodyStyle}>
+                        <div style={gridTwoCol}>
+                            <div>
+                                <label style={labelStyle}>Estimated Finish Time (Days)</label>
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={3650}
+                                    style={inputStyle}
+                                    value={form.estimated_finish_days ?? ''}
+                                    onChange={e => {
+                                        const raw = e.target.value.trim();
+                                        const parsed = raw === '' ? null : Math.max(1, Math.min(3650, parseInt(raw, 10) || 1));
+                                        setForm(f => ({
+                                            ...f,
+                                            estimated_finish_days: parsed,
+                                            reorder_remind_early_days:
+                                                parsed === null
+                                                    ? 0
+                                                    : Math.min(f.reorder_remind_early_days || 0, Math.max(0, parsed - 1)),
+                                        }));
+                                        setIsDirty(true);
+                                    }}
+                                    placeholder="e.g. 30 for sunscreen (optional)"
+                                />
+                                <p style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
+                                    Average days a customer takes to finish 1 unit. Leave blank if this item does not need refill calls.
+                                </p>
+                            </div>
+                            <div>
+                                <label style={labelStyle}>Remind Early (Days Before Finish)</label>
+                                <input
+                                    type="number"
+                                    min={0}
+                                    max={form.estimated_finish_days ? Math.max(0, form.estimated_finish_days - 1) : 0}
+                                    disabled={!form.estimated_finish_days}
+                                    style={{
+                                        ...inputStyle,
+                                        opacity: form.estimated_finish_days ? 1 : 0.55,
+                                        cursor: form.estimated_finish_days ? 'text' : 'not-allowed',
+                                    }}
+                                    value={form.estimated_finish_days ? (form.reorder_remind_early_days ?? 0) : ''}
+                                    onChange={e => {
+                                        const maxEarly = form.estimated_finish_days ? Math.max(0, form.estimated_finish_days - 1) : 0;
+                                        const val = Math.max(0, Math.min(maxEarly, parseInt(e.target.value, 10) || 0));
+                                        setForm(f => ({ ...f, reorder_remind_early_days: val }));
+                                        setIsDirty(true);
+                                    }}
+                                    placeholder="0 = exact finish day"
+                                />
+                                <p style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
+                                    Optional lead time so staff call slightly before the bottle runs out.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div style={{
+                            marginTop: 12,
+                            padding: '10px 14px',
+                            borderRadius: 'var(--radius-sm)',
+                            background: form.estimated_finish_days ? 'rgba(6, 182, 212, 0.08)' : 'var(--color-bg-tertiary)',
+                            border: form.estimated_finish_days ? '1px solid rgba(6, 182, 212, 0.25)' : '1px solid var(--color-border)',
+                            fontSize: 12.5,
+                            color: form.estimated_finish_days ? 'var(--color-text-primary)' : 'var(--color-text-muted)',
+                        }}>
+                            {form.estimated_finish_days ? (
+                                <>
+                                    After delivery, a reorder follow-up will auto-schedule in{' '}
+                                    <strong style={{ color: 'var(--color-accent)' }}>
+                                        {Math.max(1, form.estimated_finish_days - (form.reorder_remind_early_days || 0))} day(s)
+                                    </strong>{' '}
+                                    (scaled by quantity ordered; you can also override finish days per size below).
+                                </>
+                            ) : (
+                                'Disabled — enter Estimated Finish Time above (for example, 30 days) to auto-remind OMS/Staff OMS after delivery.'
+                            )}
+                        </div>
+                    </div>
+                )}
+            </div>
+
             {/* ─── SIZES / VARIANTS ─── */}
             <div style={cardStyle}>
                 <SectionHeader icon={Tag} title={`Sizes / Variants (${form.sizes.length})`} section={sizesSection} />
@@ -973,12 +1069,31 @@ export default function ProductForm({ productId }: Props) {
                                     style={{ ...inputStyle, flex: '0 0 100px' }}
                                     value={size.price || ''}
                                     onChange={e => {
+                                        const nextPrice = parseFloat(e.target.value) || 0;
                                         const updated = [...form.sizes];
-                                        updated[i] = { ...updated[i], price: parseFloat(e.target.value) || 0 };
+                                        updated[i] = { ...updated[i], price: nextPrice };
+                                        const shouldSyncBase = updated[i].is_default || updated.length === 1;
+                                        setForm(f => ({
+                                            ...f,
+                                            sizes: updated,
+                                            ...(shouldSyncBase && nextPrice > 0 ? { base_price: nextPrice } : {}),
+                                        }));
+                                        setIsDirty(true);
+                                    }}
+                                    placeholder="Sell (৳)"
+                                />
+                                <input
+                                    type="number"
+                                    style={{ ...inputStyle, flex: '0 0 95px' }}
+                                    value={size.cost_price ?? ''}
+                                    onChange={e => {
+                                        const raw = e.target.value.trim();
+                                        const updated = [...form.sizes];
+                                        updated[i] = { ...updated[i], cost_price: raw === '' ? null : (parseFloat(raw) || 0) };
                                         setForm(f => ({ ...f, sizes: updated }));
                                         setIsDirty(true);
                                     }}
-                                    placeholder="Price (৳)"
+                                    placeholder="Cost (৳)"
                                 />
                                 <input
                                     type="number"
@@ -991,6 +1106,23 @@ export default function ProductForm({ productId }: Props) {
                                         setIsDirty(true);
                                     }}
                                     placeholder="Stock"
+                                />
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={3650}
+                                    style={{ ...inputStyle, flex: '0 0 105px' }}
+                                    value={size.estimated_finish_days ?? ''}
+                                    onChange={e => {
+                                        const raw = e.target.value.trim();
+                                        const parsed = raw === '' ? null : Math.max(1, Math.min(3650, parseInt(raw, 10) || 1));
+                                        const updated = [...form.sizes];
+                                        updated[i] = { ...updated[i], estimated_finish_days: parsed };
+                                        setForm(f => ({ ...f, sizes: updated }));
+                                        setIsDirty(true);
+                                    }}
+                                    placeholder="Finish (d)"
+                                    title="Optional per-size estimated finish days (overrides product default)"
                                 />
                                 <button
                                     type="button"
@@ -1047,8 +1179,10 @@ export default function ProductForm({ productId }: Props) {
                                         label: '',
                                         ml_value: '',
                                         price: 0,
+                                        cost_price: null,
                                         sku_suffix: '',
                                         stock_quantity: 0,
+                                        estimated_finish_days: null,
                                         is_default: f.sizes.length === 0,
                                         is_active: true,
                                         sort_order: f.sizes.length,

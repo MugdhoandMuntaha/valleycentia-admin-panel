@@ -27,9 +27,11 @@ export { default as SiteSetting } from './SiteSetting';
 export { default as AboutContent } from './AboutContent';
 export { default as AuditLog } from './AuditLog';
 export { default as Guest } from './Guest';
+export { default as OmsAgent } from './OmsAgent';
 
 // Re-export interfaces
-export type { IUser, UserRole, UserStatus, IUserStatusHistory } from './User';
+export type { IUser, UserRole, UserStatus, IUserStatusHistory, IEmployeeProfile } from './User';
+export type { IOmsAgent } from './OmsAgent';
 export type { IGuest, IGuestAddress, IGuestChangeHistory, IGuestOrderMetadata } from './Guest';
 export type { IAuditLog, AuditAction } from './AuditLog';
 export type { IProduct } from './Product';

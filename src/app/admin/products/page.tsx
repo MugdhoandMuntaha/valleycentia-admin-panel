@@ -354,30 +354,55 @@ export default function AdminProductsPage() {
 
                                         {/* Price */}
                                         <td style={{ padding: '12px 16px', whiteSpace: 'nowrap' }}>
-                                            <span style={{ fontWeight: 600 }}>৳{product.base_price}</span>
-                                            {product.compare_at_price && (
-                                                <span style={{
-                                                    fontSize: 12,
-                                                    color: 'var(--color-text-muted)',
-                                                    textDecoration: 'line-through',
-                                                    marginLeft: 6,
-                                                }}>
-                                                    ৳{product.compare_at_price}
-                                                </span>
-                                            )}
-                                            {product.compare_at_price && product.discount_percent > 0 && (
-                                                <span style={{
-                                                    fontSize: 11,
-                                                    fontWeight: 600,
-                                                    color: 'var(--color-success)',
-                                                    marginLeft: 6,
-                                                    background: 'rgba(34, 197, 94, 0.1)',
-                                                    padding: '2px 6px',
-                                                    borderRadius: 4,
-                                                }}>
-                                                    {product.discount_percent}% OFF
-                                                </span>
-                                            )}
+                                            {(() => {
+                                                const activeSizes = (product.sizes || []).filter(s => s.is_active !== false && s.price > 0);
+                                                const sizePrices = activeSizes.map(s => s.price);
+                                                const minPr = sizePrices.length > 0 ? Math.min(...sizePrices) : product.base_price;
+                                                const maxPr = sizePrices.length > 0 ? Math.max(...sizePrices) : product.base_price;
+                                                const hasRange = sizePrices.length > 1 && minPr !== maxPr;
+                                                return (
+                                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                                        <div>
+                                                            <span style={{ fontWeight: 600 }}>
+                                                                {hasRange ? `৳${minPr} – ৳${maxPr}` : `৳${minPr}`}
+                                                            </span>
+                                                            {product.compare_at_price && (
+                                                                <span style={{
+                                                                    fontSize: 12,
+                                                                    color: 'var(--color-text-muted)',
+                                                                    textDecoration: 'line-through',
+                                                                    marginLeft: 6,
+                                                                }}>
+                                                                    ৳{product.compare_at_price}
+                                                                </span>
+                                                            )}
+                                                            {product.compare_at_price && product.discount_percent > 0 && (
+                                                                <span style={{
+                                                                    fontSize: 11,
+                                                                    fontWeight: 600,
+                                                                    color: 'var(--color-success)',
+                                                                    marginLeft: 6,
+                                                                    background: 'rgba(34, 197, 94, 0.1)',
+                                                                    padding: '2px 6px',
+                                                                    borderRadius: 4,
+                                                                }}>
+                                                                    {product.discount_percent}% OFF
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        {activeSizes.length > 0 && (
+                                                            <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+                                                                {activeSizes.map(sz => `${sz.label || sz.ml_value || 'Size'}: ৳${sz.price}`).join(' · ')}
+                                                            </div>
+                                                        )}
+                                                        {product.cost_price !== null && product.cost_price !== undefined && (
+                                                            <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+                                                                Purchase Cost: ৳{product.cost_price}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                );
+                                            })()}
                                         </td>
 
                                         {/* Stock */}

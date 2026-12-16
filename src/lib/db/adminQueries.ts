@@ -21,6 +21,15 @@ import { authOptions } from '@/lib/auth';
 import User from '@/lib/models/User';
 import Guest from '@/lib/models/Guest';
 import Order from '@/lib/models/Order';
+import OmsAgent from '@/lib/models/OmsAgent';
+import {
+    generateBaseUsername,
+    generateRandomSixDigitPassword,
+    hasAdminPanelAccess,
+    resolveUniqueUsername,
+    sanitizeStaffPermissions,
+    StaffPermission,
+} from '@/lib/staffPermissions';
 import Address from '@/lib/models/Address';
 import Review from '@/lib/models/Review';
 import AuditLog from '@/lib/models/AuditLog';
@@ -29,7 +38,7 @@ import { getTierByPoints } from '@/lib/rewardsConfig';
 import { maskPhoneNumber, normalizePhoneNumber } from '@/lib/phone';
 import { isUserAdmin, hasAdminPermission, AdminPermission } from '@/lib/authUtils';
 import { sanitizeNoSql } from '@/lib/sanitize';
-import { notifyStorefront } from '@/lib/sync';
+import { notifyOmsPanel, notifyStorefront } from '@/lib/sync';
 import { syncClerkUsersToMongo, syncMissingGuestsFromOrders } from '@/lib/customerSync';
 import { validateHeroSlideMedia } from '@/lib/heroSlideVideoUtils';
 import { validatePromoBannerMedia, isValidBannerLink } from '@/lib/promoBannerUtils';
@@ -47,9 +56,39 @@ function toSafeIsoString(value: unknown): string {
     return new Date().toISOString();
 }
 
-async function assertAdminPermission(permission: AdminPermission): Promise<{ id: string; email: string; role: string }> {
+async function loadLiveStaffActor(userId: string | undefined): Promise<{
+    role: string;
+    status: string;
+    permissions: StaffPermission[];
+} | null> {
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+        return null;
+    }
+    await connectToDatabase();
+    const dbUser = await User.findById(userId)
+        .select('role status permissions')
+        .lean<{ role?: string; status?: string; permissions?: string[] } | null>();
+    if (!dbUser) return null;
+    return {
+        role: (dbUser.role || 'customer').toLowerCase(),
+        status: (dbUser.status || 'active').toLowerCase(),
+        permissions: sanitizeStaffPermissions(dbUser.permissions),
+    };
+}
+
+const ADMIN_PERM_TO_STAFF_PERM: Record<AdminPermission, StaffPermission> = {
+    view_customers: 'admin:users_view',
+    suspend_users: 'admin:users_manage',
+    export_data: 'admin:users_manage',
+    anonymize_users: 'admin:users_manage',
+};
+
+async function assertAdminPermission(
+    permission: AdminPermission,
+    staffPermission?: StaffPermission | StaffPermission[]
+): Promise<{ id: string; email: string; role: string; permissions: StaffPermission[] }> {
     if (process.env.NODE_ENV === 'test') {
-        return { id: 'test_admin_id', email: 'admin@valleycentia.com', role: 'admin' };
+        return { id: 'test_admin_id', email: 'admin@valleycentia.com', role: 'admin', permissions: [] };
     }
     const session = await getServerSession(authOptions);
     const user = session?.user as { id?: string; email?: string; role?: string; permissions?: string[] } | undefined;
@@ -59,22 +98,41 @@ async function assertAdminPermission(permission: AdminPermission): Promise<{ id:
     if ((user.role || '').toLowerCase() === 'suspended') {
         throw new Error('403: Forbidden: Account suspended');
     }
-    const allowed = hasAdminPermission({
-        userId: user.id,
-        email: user.email,
-        role: user.role,
-        permissions: user.permissions,
-    }, permission);
-
-    if (!allowed) {
-        throw new Error('403: Forbidden: Administrative privileges required');
+    if (isUserAdmin({ userId: user.id, email: user.email, role: user.role })) {
+        const allowed = hasAdminPermission({
+            userId: user.id,
+            email: user.email,
+            role: user.role,
+            permissions: user.permissions,
+        }, permission);
+        if (!allowed) {
+            throw new Error('403: Forbidden: Administrative privileges required');
+        }
+        return { id: user.id || 'admin', email: user.email || 'admin', role: user.role || 'admin', permissions: [] };
     }
-    return { id: user.id || 'admin', email: user.email || 'admin', role: user.role || 'admin' };
+
+    if ((user.role || '').toLowerCase() === 'staff') {
+        const staff = await loadLiveStaffActor(user.id);
+        if (!staff || staff.status === 'suspended' || staff.role !== 'staff') {
+            throw new Error('403: Forbidden: Staff account inactive or unauthorized');
+        }
+        const neededList = staffPermission
+            ? (Array.isArray(staffPermission) ? staffPermission : [staffPermission])
+            : [ADMIN_PERM_TO_STAFF_PERM[permission]];
+        if (!neededList.some((p) => staff.permissions.includes(p))) {
+            throw new Error(`403: Forbidden: Missing permission (${neededList.join(' or ')})`);
+        }
+        return { id: user.id || 'staff', email: user.email || 'staff', role: 'staff', permissions: staff.permissions };
+    }
+
+    throw new Error('403: Forbidden: Administrative privileges required');
 }
 
-async function assertAdmin(): Promise<{ id: string; email: string; role: string }> {
+async function assertAdmin(
+    requiredPermission?: StaffPermission | StaffPermission[]
+): Promise<{ id: string; email: string; role: string; permissions: StaffPermission[] }> {
     if (process.env.NODE_ENV === 'test') {
-        return { id: 'test_admin_id', email: 'admin@valleycentia.com', role: 'admin' };
+        return { id: 'test_admin_id', email: 'admin@valleycentia.com', role: 'admin', permissions: [] };
     }
     const session = await getServerSession(authOptions);
     const user = session?.user as { id?: string; email?: string; role?: string } | undefined;
@@ -89,10 +147,25 @@ async function assertAdmin(): Promise<{ id: string; email: string; role: string 
         email: user.email,
         role: user.role,
     });
-    if (!isAdmin) {
-        throw new Error('403: Forbidden: Administrative privileges required');
+    if (isAdmin) {
+        return { id: user.id || 'admin', email: user.email || 'admin', role: user.role || 'admin', permissions: [] };
     }
-    return { id: user.id || 'admin', email: user.email || 'admin', role: user.role || 'admin' };
+    if ((user.role || '').toLowerCase() === 'staff') {
+        const staff = await loadLiveStaffActor(user.id);
+        if (!staff || staff.status === 'suspended' || staff.role !== 'staff') {
+            throw new Error('403: Forbidden: Staff account inactive or unauthorized');
+        }
+        if (requiredPermission) {
+            const needed = Array.isArray(requiredPermission) ? requiredPermission : [requiredPermission];
+            if (!needed.some((p) => staff.permissions.includes(p))) {
+                throw new Error(`403: Forbidden: Missing permission (${needed.join(' or ')})`);
+            }
+        } else if (!hasAdminPanelAccess(staff.permissions)) {
+            throw new Error('403: Forbidden: Admin panel permission required');
+        }
+        return { id: user.id || 'staff', email: user.email || 'staff', role: 'staff', permissions: staff.permissions };
+    }
+    throw new Error('403: Forbidden: Administrative privileges required');
 }
 
 function isSafeNavHref(href: string | null | undefined): boolean {
@@ -131,6 +204,8 @@ export interface AdminProduct {
     in_stock: boolean;
     stock_quantity: number;
     low_stock_threshold: number;
+    estimated_finish_days?: number | null;
+    reorder_remind_early_days?: number;
     rating_avg: number;
     review_count: number;
     meta_title: string | null;
@@ -144,12 +219,12 @@ export interface AdminProduct {
     brand_name?: string | null;
     category_name?: string | null;
     primary_image_url?: string | null;
-    sizes?: { id?: string; label: string; ml_value: string | null; price: number; stock_quantity: number; is_default: boolean; is_active: boolean }[];
+    sizes?: { id?: string; label: string; ml_value: string | null; price: number; cost_price?: number | null; stock_quantity: number; estimated_finish_days?: number | null; is_default: boolean; is_active: boolean }[];
 }
 
 export interface AdminProductFull extends AdminProduct {
     images: { id?: string; url: string; alt_text: string | null; is_primary: boolean; sort_order: number; variant_id?: string | null }[];
-    sizes: { id?: string; label: string; ml_value: string | null; price: number; sku_suffix: string | null; stock_quantity: number; is_default: boolean; is_active: boolean; sort_order: number }[];
+    sizes: { id?: string; label: string; ml_value: string | null; price: number; cost_price?: number | null; sku_suffix: string | null; stock_quantity: number; estimated_finish_days?: number | null; is_default: boolean; is_active: boolean; sort_order: number }[];
     key_benefits: { id?: string; icon_name: string; title: string; description: string; sort_order: number }[];
     highlights: { id?: string; highlight: string; sort_order: number }[];
     badges: { id?: string; badge: string; custom_label: string | null; badge_color: string | null; is_primary: boolean }[];
@@ -175,6 +250,8 @@ export interface ProductFormData {
     in_stock: boolean;
     stock_quantity: number;
     low_stock_threshold: number;
+    estimated_finish_days?: number | null;
+    reorder_remind_early_days?: number;
     meta_title: string;
     meta_description: string;
     tags: string[];
@@ -182,7 +259,7 @@ export interface ProductFormData {
     brand_id: string | null;
     category_id: string | null;
     images: { id?: string; url: string; alt_text: string; is_primary: boolean; sort_order: number; variant_id?: string | null }[];
-    sizes: { id?: string; label: string; ml_value: string; price: number; sku_suffix: string; stock_quantity: number; is_default: boolean; is_active: boolean; sort_order: number }[];
+    sizes: { id?: string; label: string; ml_value: string; price: number; cost_price?: number | null; sku_suffix: string; stock_quantity: number; estimated_finish_days?: number | null; is_default: boolean; is_active: boolean; sort_order: number }[];
     key_benefits: { icon_name: string; title: string; description: string; sort_order: number }[];
     highlights: { highlight: string; sort_order: number }[];
     badges: { badge: string; custom_label: string; badge_color: string; is_primary: boolean }[];
@@ -284,7 +361,7 @@ export interface VisibleChangeFormData {
 
 export async function getAdminProducts(): Promise<AdminProduct[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:products_view', 'admin:dashboard']);
     const products = await Product.find()
         .populate('brandId', 'name')
         .populate('categoryId', 'name')
@@ -306,6 +383,8 @@ export async function getAdminProducts(): Promise<AdminProduct[]> {
             sku: p.sku, barcode: p.barcode, weight_grams: p.weightGrams,
             is_active: p.isActive, is_featured: p.isFeatured, in_stock: p.inStock,
             stock_quantity: p.stockQuantity, low_stock_threshold: p.lowStockThreshold,
+            estimated_finish_days: p.estimatedFinishDays ?? null,
+            reorder_remind_early_days: Number(p.reorderRemindEarlyDays) || 0,
             rating_avg: p.ratingAvg, review_count: p.reviewCount,
             meta_title: p.metaTitle, meta_description: p.metaDescription,
             tags: p.tags?.length ? p.tags : null, concerns: p.concerns?.length ? p.concerns : null,
@@ -320,7 +399,9 @@ export async function getAdminProducts(): Promise<AdminProduct[]> {
                 label: s.label,
                 ml_value: s.mlValue || null,
                 price: s.price,
+                cost_price: s.costPrice ?? null,
                 stock_quantity: s.stockQuantity,
+                estimated_finish_days: s.estimatedFinishDays ?? null,
                 is_default: s.isDefault,
                 is_active: s.isActive,
             })),
@@ -330,7 +411,7 @@ export async function getAdminProducts(): Promise<AdminProduct[]> {
 
 export async function getAdminProductById(id: string): Promise<AdminProductFull | null> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:products_view', 'admin:products_manage']);
     if (!isValidMongoId(id)) return null;
     const product = await Product.findById(id)
         .populate('brandId', 'name')
@@ -356,6 +437,8 @@ export async function getAdminProductById(id: string): Promise<AdminProductFull 
         sku: product.sku, barcode: product.barcode, weight_grams: product.weightGrams,
         is_active: product.isActive, is_featured: product.isFeatured, in_stock: product.inStock,
         stock_quantity: product.stockQuantity, low_stock_threshold: product.lowStockThreshold,
+        estimated_finish_days: product.estimatedFinishDays ?? null,
+        reorder_remind_early_days: Number(product.reorderRemindEarlyDays) || 0,
         rating_avg: product.ratingAvg, review_count: product.reviewCount,
         meta_title: product.metaTitle, meta_description: product.metaDescription,
         tags: product.tags?.length ? product.tags : null, concerns: product.concerns?.length ? product.concerns : null,
@@ -366,7 +449,7 @@ export async function getAdminProductById(id: string): Promise<AdminProductFull 
         category_name: category ? (category.name as string) : null,
         primary_image_url: primaryImage ? primaryImage.url : null,
         images: (product.images || []).map(i => ({ id: String(i._id), url: i.url, alt_text: i.altText || null, is_primary: i.isPrimary, sort_order: i.sortOrder, variant_id: i.variantId ? String(i.variantId) : null })), 
-        sizes: (product.sizes || []).map(s => ({ id: String(s._id), label: s.label, ml_value: s.mlValue || null, price: s.price, sku_suffix: s.skuSuffix || null, stock_quantity: s.stockQuantity, is_default: s.isDefault, is_active: s.isActive, sort_order: s.sortOrder })),
+        sizes: (product.sizes || []).map(s => ({ id: String(s._id), label: s.label, ml_value: s.mlValue || null, price: s.price, cost_price: s.costPrice ?? null, sku_suffix: s.skuSuffix || null, stock_quantity: s.stockQuantity, estimated_finish_days: s.estimatedFinishDays ?? null, is_default: s.isDefault, is_active: s.isActive, sort_order: s.sortOrder })),
         key_benefits: (product.keyBenefits || []).map(kb => ({ id: String(kb._id), icon_name: kb.iconName, title: kb.title, description: kb.description, sort_order: kb.sortOrder })),
         highlights: (product.highlights || []).map(h => ({ id: String(h._id), highlight: h.highlight, sort_order: h.sortOrder })),
         badges: (product.badges || []).map(b => ({ id: String(b._id), badge: b.badge, custom_label: b.customLabel || null, badge_color: b.badgeColor || null, is_primary: b.isPrimary })),
@@ -377,7 +460,7 @@ export async function getAdminProductById(id: string): Promise<AdminProductFull 
 export async function createProduct(data: ProductFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:products_manage');
         const cleanData = sanitizeNoSql(data);
 
         const cleanName = (cleanData.name || '').trim();
@@ -393,18 +476,15 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
         const basePriceNum = Number(cleanData.base_price);
         const discountNum = Number(cleanData.discount_percent || 0);
         if (!Number.isFinite(basePriceNum) || basePriceNum < 0) {
-            return { id: null, error: 'Base price must be a non-negative number' };
+            return { id: null, error: 'Selling price must be a non-negative number' };
         }
         if (!Number.isFinite(discountNum) || discountNum < 0 || discountNum >= 100) {
             return { id: null, error: 'Discount percentage must be between 0 and 99.99' };
         }
 
-        const discountedPrice = discountNum > 0
-            ? Math.round(basePriceNum * (1 - discountNum / 100) * 100) / 100
-            : basePriceNum;
         const storedCostPrice = cleanData.cost_price !== null && cleanData.cost_price !== undefined
             ? Math.max(0, Number(cleanData.cost_price) || 0)
-            : discountedPrice;
+            : null;
 
         // Map sizes, generating ObjectIds and tracking temp IDs
         const sizeIdMap = new Map<string, mongoose.Types.ObjectId>();
@@ -418,8 +498,13 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
                 label: s.label,
                 mlValue: s.ml_value,
                 price: Math.max(0, Number(s.price) || 0),
+                costPrice: s.cost_price !== null && s.cost_price !== undefined ? Math.max(0, Number(s.cost_price) || 0) : null,
                 skuSuffix: s.sku_suffix,
                 stockQuantity: Math.max(0, Math.floor(Number(s.stock_quantity) || 0)),
+                estimatedFinishDays:
+                    s.estimated_finish_days !== null && s.estimated_finish_days !== undefined && Number(s.estimated_finish_days) > 0
+                        ? Math.min(3650, Math.floor(Number(s.estimated_finish_days)))
+                        : null,
                 isDefault: s.is_default,
                 isActive: s.is_active,
                 sortOrder: s.sort_order,
@@ -427,8 +512,25 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
         });
         const validSizeIds = new Set(mappedSizes.map(s => String(s._id)));
 
+        const estimatedFinishDays =
+            cleanData.estimated_finish_days !== null && cleanData.estimated_finish_days !== undefined && Number(cleanData.estimated_finish_days) > 0
+                ? Math.min(3650, Math.floor(Number(cleanData.estimated_finish_days)))
+                : null;
+        const reorderRemindEarlyDays = estimatedFinishDays
+            ? Math.min(Math.max(0, Math.floor(Number(cleanData.reorder_remind_early_days) || 0)), Math.max(0, estimatedFinishDays - 1))
+            : 0;
+
+        const activeMappedSizes = mappedSizes.filter(s => s.isActive !== false);
+        const defaultOrSingleSize = activeMappedSizes.find(s => s.isDefault) || (activeMappedSizes.length === 1 ? activeMappedSizes[0] : null);
+        const effectiveSellingPrice = defaultOrSingleSize && defaultOrSingleSize.price > 0
+            ? defaultOrSingleSize.price
+            : basePriceNum;
+        const compareAtVal = discountNum > 0
+            ? Math.round((effectiveSellingPrice / (1 - discountNum / 100)) * 100) / 100
+            : null;
+
         const effectiveStock = mappedSizes.length > 0
-            ? mappedSizes.filter(s => s.isActive !== false).reduce((sum, s) => sum + s.stockQuantity, 0)
+            ? activeMappedSizes.reduce((sum, s) => sum + s.stockQuantity, 0)
             : Math.max(0, Math.floor(Number(cleanData.stock_quantity) || 0));
 
         // Map images, validating variantId references
@@ -445,12 +547,14 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
             name: cleanName, slug: cleanSlug, subtitle: canonicalSubtitle || null,
             shortDescription: canonicalSubtitle || null, description: cleanData.description || null,
             howToUse: cleanData.how_to_use || null, ingredients: cleanData.ingredients || null,
-            basePrice: discountedPrice,
-            compareAtPrice: discountNum > 0 ? basePriceNum : null,
+            basePrice: effectiveSellingPrice,
+            compareAtPrice: compareAtVal,
             discountPercent: discountNum, costPrice: storedCostPrice,
             sku: cleanData.sku || null, barcode: cleanData.barcode || null, weightGrams: cleanData.weight_grams,
             isActive: cleanData.is_active, isFeatured: cleanData.is_featured, inStock: cleanData.in_stock,
             stockQuantity: effectiveStock, lowStockThreshold: Math.max(0, Number(cleanData.low_stock_threshold) || 5),
+            estimatedFinishDays,
+            reorderRemindEarlyDays,
             metaTitle: cleanData.meta_title || null, metaDescription: cleanData.meta_description || null,
             tags: (cleanData.tags || []).length > 0 ? cleanData.tags : [], concerns: (cleanData.concerns || []).length > 0 ? cleanData.concerns : [],
             brandId: cleanData.brand_id || null, categoryId: cleanData.category_id || null,
@@ -471,7 +575,10 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
             }
         }
 
-        await notifyStorefront(['products', `product:${cleanSlug}`, 'sections', 'visible-changes']);
+        await Promise.all([
+            notifyStorefront(['products', `product:${cleanSlug}`, 'sections', 'visible-changes']),
+            notifyOmsPanel(['/admin/cost-calculator', '/admin/analytics']),
+        ]);
         return { id: String(product._id), error: null };
     } catch (err) {
         console.error('Product creation error:', err);
@@ -482,7 +589,7 @@ export async function createProduct(data: ProductFormData): Promise<{ id: string
 export async function updateProduct(id: string, data: ProductFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:products_manage');
         if (!isValidMongoId(id)) {
             return { error: 'Invalid product ID' };
         }
@@ -501,18 +608,15 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
         const basePriceNum = Number(cleanData.base_price);
         const discountNum = Number(cleanData.discount_percent || 0);
         if (!Number.isFinite(basePriceNum) || basePriceNum < 0) {
-            return { error: 'Base price must be a non-negative number' };
+            return { error: 'Selling price must be a non-negative number' };
         }
         if (!Number.isFinite(discountNum) || discountNum < 0 || discountNum >= 100) {
             return { error: 'Discount percentage must be between 0 and 99.99' };
         }
 
-        const discountedPrice = discountNum > 0
-            ? Math.round(basePriceNum * (1 - discountNum / 100) * 100) / 100
-            : basePriceNum;
         const storedCostPrice = cleanData.cost_price !== null && cleanData.cost_price !== undefined
             ? Math.max(0, Number(cleanData.cost_price) || 0)
-            : discountedPrice;
+            : null;
 
         const existingProduct = await Product.findById(id).lean();
         if (!existingProduct) {
@@ -530,8 +634,13 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
                 label: s.label,
                 mlValue: s.ml_value,
                 price: Math.max(0, Number(s.price) || 0),
+                costPrice: s.cost_price !== null && s.cost_price !== undefined ? Math.max(0, Number(s.cost_price) || 0) : null,
                 skuSuffix: s.sku_suffix,
                 stockQuantity: Math.max(0, Math.floor(Number(s.stock_quantity) || 0)),
+                estimatedFinishDays:
+                    s.estimated_finish_days !== null && s.estimated_finish_days !== undefined && Number(s.estimated_finish_days) > 0
+                        ? Math.min(3650, Math.floor(Number(s.estimated_finish_days)))
+                        : null,
                 isDefault: s.is_default,
                 isActive: s.is_active,
                 sortOrder: s.sort_order,
@@ -539,8 +648,25 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
         });
         const validSizeIds = new Set(mappedSizes.map(s => String(s._id)));
 
+        const estimatedFinishDays =
+            cleanData.estimated_finish_days !== null && cleanData.estimated_finish_days !== undefined && Number(cleanData.estimated_finish_days) > 0
+                ? Math.min(3650, Math.floor(Number(cleanData.estimated_finish_days)))
+                : null;
+        const reorderRemindEarlyDays = estimatedFinishDays
+            ? Math.min(Math.max(0, Math.floor(Number(cleanData.reorder_remind_early_days) || 0)), Math.max(0, estimatedFinishDays - 1))
+            : 0;
+
+        const activeMappedSizes = mappedSizes.filter(s => s.isActive !== false);
+        const defaultOrSingleSize = activeMappedSizes.find(s => s.isDefault) || (activeMappedSizes.length === 1 ? activeMappedSizes[0] : null);
+        const effectiveSellingPrice = defaultOrSingleSize && defaultOrSingleSize.price > 0
+            ? defaultOrSingleSize.price
+            : basePriceNum;
+        const compareAtVal = discountNum > 0
+            ? Math.round((effectiveSellingPrice / (1 - discountNum / 100)) * 100) / 100
+            : null;
+
         const effectiveStock = mappedSizes.length > 0
-            ? mappedSizes.filter(s => s.isActive !== false).reduce((sum, s) => sum + s.stockQuantity, 0)
+            ? activeMappedSizes.reduce((sum, s) => sum + s.stockQuantity, 0)
             : Math.max(0, Math.floor(Number(cleanData.stock_quantity) || 0));
 
         const mappedImages = (cleanData.images || []).map(i => {
@@ -559,12 +685,14 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
             name: cleanName, slug: cleanSlug, subtitle: canonicalSubtitle || null,
             shortDescription: canonicalSubtitle || null, description: cleanData.description || null,
             howToUse: cleanData.how_to_use || null, ingredients: cleanData.ingredients || null,
-            basePrice: discountedPrice,
-            compareAtPrice: discountNum > 0 ? basePriceNum : null,
+            basePrice: effectiveSellingPrice,
+            compareAtPrice: compareAtVal,
             discountPercent: discountNum, costPrice: storedCostPrice,
             sku: cleanData.sku || null, barcode: cleanData.barcode || null, weightGrams: cleanData.weight_grams,
             isActive: cleanData.is_active, isFeatured: cleanData.is_featured, inStock: cleanData.in_stock,
             stockQuantity: effectiveStock, lowStockThreshold: Math.max(0, Number(cleanData.low_stock_threshold) || 5),
+            estimatedFinishDays,
+            reorderRemindEarlyDays,
             metaTitle: cleanData.meta_title || null, metaDescription: cleanData.meta_description || null,
             tags: (cleanData.tags || []).length > 0 ? cleanData.tags : [], concerns: (cleanData.concerns || []).length > 0 ? cleanData.concerns : [],
             brandId: cleanData.brand_id || null, categoryId: cleanData.category_id || null,
@@ -597,11 +725,22 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
             }
         }
 
+        // Sync purchasePrice override in OMS ProductCost collection when an existing cost doc exists
+        if (storedCostPrice !== null) {
+            await mongoose.connection.collection('productcosts').updateOne(
+                { productId: productObjectId },
+                { $set: { purchasePrice: storedCostPrice, updatedAt: new Date(), updatedBy: 'admin-panel' } }
+            );
+        }
+
         const productTags = ['products', `product:${cleanSlug}`, 'sections', 'visible-changes'];
         if (existingProduct.slug && existingProduct.slug !== cleanSlug) {
             productTags.push(`product:${existingProduct.slug}`);
         }
-        await notifyStorefront(productTags);
+        await Promise.all([
+            notifyStorefront(productTags),
+            notifyOmsPanel(['/admin/cost-calculator', '/admin/analytics']),
+        ]);
         return { error: null };
     } catch (err) {
         return { error: err instanceof Error ? err.message : 'Failed' };
@@ -611,7 +750,7 @@ export async function updateProduct(id: string, data: ProductFormData): Promise<
 export async function deleteProduct(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:products_delete');
         if (!isValidMongoId(id)) {
             return { error: 'Invalid product ID' };
         }
@@ -648,7 +787,7 @@ export async function deleteProduct(id: string): Promise<{ error: string | null 
 
 export async function getBrandsAndCategories(): Promise<{ brands: BrandOption[]; categories: CategoryOption[]; sections: SectionOption[] }> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:products_view', 'admin:products_manage', 'admin:brands', 'admin:sections']);
     const [brands, categories, sections] = await Promise.all([
         Brand.find({ isActive: true }).sort('name').lean(),
         Category.find({ isActive: true }).sort('name').lean(),
@@ -668,7 +807,7 @@ export async function getBrandsAndCategories(): Promise<{ brands: BrandOption[];
 
 export async function getAdminBrands(): Promise<AdminBrand[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:brands', 'admin:products_view', 'admin:products_manage']);
     const brands = await Brand.find().sort({ sortOrder: 1, name: 1 }).lean();
     return brands.map(b => ({
         id: String(b._id), name: b.name, slug: b.slug, tagline: b.tagline, description: b.description,
@@ -681,7 +820,7 @@ export async function getAdminBrands(): Promise<AdminBrand[]> {
 export async function createBrand(data: BrandFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:brands');
         const cleanData = sanitizeNoSql(data);
         const brand = await Brand.create({
             name: cleanData.name, slug: cleanData.slug, tagline: cleanData.tagline || null,
@@ -699,7 +838,7 @@ export async function createBrand(data: BrandFormData): Promise<{ id: string | n
 export async function updateBrand(id: string, data: BrandFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:brands');
         if (!isValidMongoId(id)) return { error: 'Invalid brand ID' };
         const cleanData = sanitizeNoSql(data);
         await Brand.findByIdAndUpdate(id, {
@@ -718,7 +857,7 @@ export async function updateBrand(id: string, data: BrandFormData): Promise<{ er
 export async function deleteBrand(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:brands');
         if (!isValidMongoId(id)) return { error: 'Invalid brand ID' };
         const existing = await Brand.findById(id).select('logoUrl').lean();
         await Brand.findByIdAndDelete(id);
@@ -740,7 +879,7 @@ export async function deleteBrand(id: string): Promise<{ error: string | null }>
 
 export async function getAdminSections(): Promise<AdminSection[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:sections');
     const sections = await HomepageSection.find().sort({ sortOrder: 1 }).lean();
     return sections.map(s => ({
         id: String(s._id), section_type: s.sectionType, title: s.title, subtitle: s.subtitle,
@@ -754,7 +893,7 @@ export async function getAdminSections(): Promise<AdminSection[]> {
 export async function createSection(data: SectionFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:sections');
         const cleanData = sanitizeNoSql(data);
         const section = await HomepageSection.create({
             sectionType: cleanData.section_type, title: cleanData.title, subtitle: cleanData.subtitle || null,
@@ -771,7 +910,7 @@ export async function createSection(data: SectionFormData): Promise<{ id: string
 export async function updateSection(id: string, data: SectionFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:sections');
         if (!isValidMongoId(id)) return { error: 'Invalid section ID' };
         const cleanData = sanitizeNoSql(data);
         await HomepageSection.findByIdAndUpdate(id, {
@@ -789,7 +928,7 @@ export async function updateSection(id: string, data: SectionFormData): Promise<
 export async function deleteSection(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:sections');
         if (!isValidMongoId(id)) return { error: 'Invalid section ID' };
         await HomepageSection.findByIdAndDelete(id);
         await notifyStorefront(['sections']);
@@ -804,7 +943,7 @@ export async function deleteSection(id: string): Promise<{ error: string | null 
 
 export async function getAdminHeroSlides(): Promise<AdminHeroSlide[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:hero_slides');
     const slides = await HeroSlide.find().sort({ sortOrder: 1, createdAt: -1 }).lean();
     return slides.map(s => ({
         id: String(s._id), title: s.title, subtitle: s.subtitle, cta_text: s.ctaText,
@@ -843,7 +982,7 @@ async function cleanupOrphanSlideMedia(urlsToClean: (string | null | undefined)[
 export async function createHeroSlide(data: HeroSlideFormData): Promise<{ id: string | null; error: string | null; status?: number }> {
     await connectToDatabase();
     try {
-        const admin = await assertAdmin();
+        const admin = await assertAdmin('admin:hero_slides');
         const cleanData = sanitizeNoSql(data);
         if (!cleanData.title?.trim()) return { id: null, error: 'Title is required', status: 422 };
 
@@ -896,7 +1035,7 @@ export async function createHeroSlide(data: HeroSlideFormData): Promise<{ id: st
 export async function updateHeroSlide(id: string, data: HeroSlideFormData): Promise<{ error: string | null; status?: number }> {
     await connectToDatabase();
     try {
-        const admin = await assertAdmin();
+        const admin = await assertAdmin('admin:hero_slides');
         if (!isValidMongoId(id)) return { error: 'Invalid slide ID', status: 400 };
         const cleanData = sanitizeNoSql(data);
         if (!cleanData.title?.trim()) return { error: 'Title is required', status: 422 };
@@ -972,7 +1111,7 @@ export async function updateHeroSlide(id: string, data: HeroSlideFormData): Prom
 export async function deleteHeroSlide(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        const admin = await assertAdmin();
+        const admin = await assertAdmin('admin:hero_slides');
         if (!isValidMongoId(id)) return { error: 'Invalid slide ID' };
         const existing = await HeroSlide.findById(id).lean();
         await HeroSlide.findByIdAndDelete(id);
@@ -1057,7 +1196,7 @@ async function cleanupOrphanPromoMedia(urlsToClean: (string | null | undefined)[
 
 export async function getAdminPromoBanners(): Promise<AdminPromoBanner[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:promo_banners');
     let banners = await PromoBanner.find().sort({ position: 1 }).lean();
 
     // Auto-seed if empty
@@ -1150,7 +1289,7 @@ function buildPromoBannerTargetQuery(idOrPosition: string | number): Record<stri
 
 export async function getAdminPromoBannerById(idOrPosition: string | number): Promise<AdminPromoBanner | null> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:promo_banners');
     const query = buildPromoBannerTargetQuery(idOrPosition);
     if (!query) return null;
 
@@ -1179,7 +1318,7 @@ export async function updatePromoBanner(
 ): Promise<{ error: string | null; status?: number }> {
     await connectToDatabase();
     try {
-        const admin = await assertAdmin();
+        const admin = await assertAdmin('admin:promo_banners');
         const cleanData = sanitizeNoSql(data);
         if (!cleanData.title?.trim()) {
             return { error: 'Title is required', status: 422 };
@@ -1280,7 +1419,7 @@ export async function clearPromoBannerMedia(
 ): Promise<{ error: string | null; status?: number }> {
     await connectToDatabase();
     try {
-        const admin = await assertAdmin();
+        const admin = await assertAdmin('admin:promo_banners');
         const query = buildPromoBannerTargetQuery(idOrPosition);
         if (!query) return { error: 'Invalid promo banner target', status: 400 };
 
@@ -1347,7 +1486,7 @@ export async function clearPromoBannerMedia(
 
 export async function getAboutContent(): Promise<AboutContentMap> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:about');
     const data = await AboutContent.find().lean();
     const map: AboutContentMap = {};
     data.forEach(row => { map[row.sectionKey] = row.content; });
@@ -1357,7 +1496,7 @@ export async function getAboutContent(): Promise<AboutContentMap> {
 export async function updateAboutSection(sectionKey: string, content: unknown): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:about');
         const cleanKey = sanitizeNoSql(sectionKey);
         const cleanContent = sanitizeNoSql(content);
         await AboutContent.findOneAndUpdate(
@@ -1381,7 +1520,7 @@ export async function updateAboutSection(sectionKey: string, content: unknown): 
 
 export async function getAdminNavLinks(): Promise<AdminNavLink[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:navigation');
     const all = await NavLink.find().populate('linkedCategoryId', 'name').sort({ sortOrder: 1 }).lean();
 
     const mapped: AdminNavLink[] = all.map(n => {
@@ -1407,7 +1546,7 @@ export async function getAdminNavLinks(): Promise<AdminNavLink[]> {
 export async function createNavLink(data: NavLinkFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:navigation');
         const cleanData = sanitizeNoSql(data);
         if (!cleanData.label?.trim()) return { id: null, error: 'Label is required' };
         if (!isSafeNavHref(cleanData.href)) {
@@ -1428,7 +1567,7 @@ export async function createNavLink(data: NavLinkFormData): Promise<{ id: string
 export async function updateNavLink(id: string, data: NavLinkFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:navigation');
         if (!isValidMongoId(id)) return { error: 'Invalid navigation link ID' };
         const cleanData = sanitizeNoSql(data);
         if (!cleanData.label?.trim()) return { error: 'Label is required' };
@@ -1466,7 +1605,7 @@ export async function updateNavLink(id: string, data: NavLinkFormData): Promise<
 export async function deleteNavLink(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:navigation');
         if (!isValidMongoId(id)) return { error: 'Invalid navigation link ID' };
         await NavLink.deleteMany({ parentId: id });
         await NavLink.findByIdAndDelete(id);
@@ -1482,7 +1621,7 @@ export async function deleteNavLink(id: string): Promise<{ error: string | null 
 
 export async function getAdminSiteSettings(): Promise<SiteSettingRow[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:settings');
     
     const DEFAULT_POLICIES = [
         {
@@ -1618,7 +1757,7 @@ export async function getAdminSiteSettings(): Promise<SiteSettingRow[]> {
 
 export async function getAdminNavigationEnabled(): Promise<boolean> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:navigation', 'admin:settings']);
     const setting = await SiteSetting.findOne({ key: 'navigation_settings' }).lean();
     if (setting && typeof setting.value === 'object' && setting.value !== null) {
         const val = setting.value as Record<string, unknown>;
@@ -1632,7 +1771,7 @@ export async function getAdminNavigationEnabled(): Promise<boolean> {
 export async function setAdminNavigationEnabled(enabled: boolean): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin(['admin:navigation', 'admin:settings']);
         await SiteSetting.findOneAndUpdate(
             { key: 'navigation_settings' },
             {
@@ -1653,7 +1792,7 @@ export async function setAdminNavigationEnabled(enabled: boolean): Promise<{ err
 export async function updateSiteSetting(key: string, value: Record<string, unknown>): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:settings');
         const cleanKey = sanitizeNoSql(key);
         const cleanValue = sanitizeNoSql(value);
         await SiteSetting.findOneAndUpdate(
@@ -1678,7 +1817,7 @@ export async function updateSiteSetting(key: string, value: Record<string, unkno
 
 export async function getAdminCoupons(): Promise<AdminCoupon[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:coupons');
     const coupons = await Coupon.find().sort({ createdAt: -1 }).lean();
     return coupons.map(c => ({
         id: String(c._id), code: c.code, description: c.description,
@@ -1723,7 +1862,7 @@ function validateCouponData(cleanData: CouponFormData): string | null {
 export async function createCoupon(data: CouponFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:coupons');
         const cleanData = sanitizeNoSql(data);
         const validationError = validateCouponData(cleanData);
         if (validationError) return { id: null, error: validationError };
@@ -1745,7 +1884,7 @@ export async function createCoupon(data: CouponFormData): Promise<{ id: string |
 export async function updateCoupon(id: string, data: CouponFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:coupons');
         if (!isValidMongoId(id)) return { error: 'Invalid coupon ID' };
         const cleanData = sanitizeNoSql(data);
         const validationError = validateCouponData(cleanData);
@@ -1768,7 +1907,7 @@ export async function updateCoupon(id: string, data: CouponFormData): Promise<{ 
 export async function deleteCoupon(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:coupons');
         if (!isValidMongoId(id)) return { error: 'Invalid coupon ID' };
         await Coupon.findByIdAndDelete(id);
         await ProductCoupon.deleteMany({ couponId: id });
@@ -1784,7 +1923,7 @@ export async function deleteCoupon(id: string): Promise<{ error: string | null }
 
 export async function getAdminVisibleChanges(): Promise<AdminVisibleChange[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin('admin:visible_changes');
     const changes = await VisibleChange.find()
         .populate('productId', 'name slug basePrice compareAtPrice discountPercent ratingAvg reviewCount images sizes')
         .sort({ sortOrder: 1, createdAt: -1 }).lean();
@@ -1831,7 +1970,7 @@ export async function getAdminVisibleChanges(): Promise<AdminVisibleChange[]> {
 export async function createVisibleChange(data: VisibleChangeFormData): Promise<{ id: string | null; error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:visible_changes');
         const cleanData = sanitizeNoSql(data);
         const vc = await VisibleChange.create({
             productId: cleanData.product_id || null, beforeImage: cleanData.before_image,
@@ -1864,7 +2003,7 @@ async function cleanupOrphanVisibleChangeMedia(urls: (string | null | undefined)
 export async function updateVisibleChange(id: string, data: VisibleChangeFormData): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:visible_changes');
         if (!isValidMongoId(id)) return { error: 'Invalid visible change ID' };
         const cleanData = sanitizeNoSql(data);
         const existing = await VisibleChange.findById(id).select('beforeImage afterImage').lean();
@@ -1893,7 +2032,7 @@ export async function updateVisibleChange(id: string, data: VisibleChangeFormDat
 export async function deleteVisibleChange(id: string): Promise<{ error: string | null }> {
     await connectToDatabase();
     try {
-        await assertAdmin();
+        await assertAdmin('admin:visible_changes');
         if (!isValidMongoId(id)) return { error: 'Invalid visible change ID' };
         const existing = await VisibleChange.findById(id).select('beforeImage afterImage').lean();
         await VisibleChange.findByIdAndDelete(id);
@@ -1908,21 +2047,21 @@ export async function deleteVisibleChange(id: string): Promise<{ error: string |
 
 export async function getActiveProductsSimple(): Promise<{ id: string; name: string; slug: string }[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:products_view', 'admin:products_manage', 'admin:coupons', 'admin:visible_changes']);
     const list = await Product.find({ isActive: true }).select('name slug').sort('name').lean();
     return list.map(p => ({ id: String(p._id), name: p.name, slug: p.slug }));
 }
 
 export async function getAvailableCouponsSimple(): Promise<{ id: string; code: string }[]> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:coupons', 'admin:products_manage']);
     const list = await Coupon.find({ isActive: true }).sort('code').lean();
     return list.map(c => ({ id: String(c._id), code: c.code }));
 }
 
 export async function getProductCoupon(productId: string): Promise<{ couponId: string; couponPrice: number | null } | null> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:coupons', 'admin:products_view', 'admin:products_manage']);
     if (!isValidMongoId(productId)) return null;
     const pc = await ProductCoupon.findOne({ productId }).lean();
     if (!pc) return null;
@@ -1931,7 +2070,7 @@ export async function getProductCoupon(productId: string): Promise<{ couponId: s
 
 export async function assignProductCoupon(productId: string, couponId: string | null, couponPrice: number | null): Promise<void> {
     await connectToDatabase();
-    await assertAdmin();
+    await assertAdmin(['admin:coupons', 'admin:products_manage']);
     if (!isValidMongoId(productId)) {
         throw new Error('Invalid product ID');
     }
@@ -2975,4 +3114,455 @@ export async function anonymizeCustomer(userId: string): Promise<{ success: bool
 
 function isValidMongoId(str: string): boolean {
     return /^[0-9a-fA-F]{24}$/.test(str);
+}
+
+// ---------------------------------------------------------------------------
+// EMPLOYEE MANAGEMENT (Staff OMS Accounts, Posts, Credentials & Permissions)
+// ---------------------------------------------------------------------------
+
+export interface AdminEmployeeDto {
+    id: string;
+    fullName: string;
+    username: string;
+    email: string;
+    phone: string | null;
+    post: string;
+    department: string;
+    employeeCode: string;
+    orderCapacity: number;
+    openOrdersCount: number;
+    status: 'active' | 'suspended';
+    permissions: StaffPermission[];
+    mustChangePassword: boolean;
+    passwordChangedAt: string | null;
+    lastLoginAt: string | null;
+    createdAt: string;
+}
+
+export interface CreateEmployeeInput {
+    fullName: string;
+    post: string;
+    department?: string;
+    email?: string;
+    phone?: string;
+    orderCapacity?: number;
+    permissions: string[];
+}
+
+export interface UpdateEmployeeInput {
+    fullName?: string;
+    post?: string;
+    department?: string;
+    email?: string;
+    phone?: string;
+    orderCapacity?: number;
+    permissions?: string[];
+    status?: 'active' | 'suspended';
+}
+
+const EMPLOYEE_OPEN_ORDER_STATUSES = [
+    'pending',
+    'incomplete',
+    'on_hold',
+    'scheduled',
+    'confirmed',
+    'processing',
+];
+
+function mapEmployeeUserToDto(
+    userDoc: Record<string, any>,
+    openOrdersCount: number
+): AdminEmployeeDto {
+    const profile = (userDoc.employeeProfile || {}) as Record<string, any>;
+    return {
+        id: String(userDoc._id),
+        fullName: String(userDoc.fullName || userDoc.displayName || userDoc.username || userDoc.email || 'Employee'),
+        username: String(userDoc.username || ''),
+        email: String(userDoc.email || ''),
+        phone: userDoc.phone ? String(userDoc.phone) : null,
+        post: String(profile.post || 'Staff Executive'),
+        department: String(profile.department || 'Operations'),
+        employeeCode: String(profile.employeeCode || ''),
+        orderCapacity: Number(profile.orderCapacity) > 0 ? Number(profile.orderCapacity) : 50,
+        openOrdersCount,
+        status: userDoc.status === 'suspended' ? 'suspended' : 'active',
+        permissions: sanitizeStaffPermissions(userDoc.permissions),
+        mustChangePassword: Boolean(profile.mustChangePassword),
+        passwordChangedAt: profile.passwordChangedAt ? toSafeIsoString(profile.passwordChangedAt) : null,
+        lastLoginAt: userDoc.lastLoginAt ? toSafeIsoString(userDoc.lastLoginAt) : null,
+        createdAt: toSafeIsoString(userDoc.createdAt),
+    };
+}
+
+export async function getAdminEmployees(): Promise<{
+    employees: AdminEmployeeDto[];
+    error: string | null;
+}> {
+    await connectToDatabase();
+    try {
+        await assertAdmin('admin:employees_manage');
+        const staffUsers = await User.find({ role: 'staff' }).sort({ createdAt: -1 }).lean();
+        const userIds = staffUsers.map((u) => u._id);
+
+        const openOrderAgg = userIds.length > 0
+            ? await Order.aggregate([
+                  {
+                      $match: {
+                          isDeleted: { $ne: true },
+                          'assignedTo.userId': { $in: userIds },
+                          status: { $in: EMPLOYEE_OPEN_ORDER_STATUSES },
+                      },
+                  },
+                  { $group: { _id: '$assignedTo.userId', count: { $sum: 1 } } },
+              ])
+            : [];
+        const openCountMap = new Map<string, number>(
+            openOrderAgg.map((row: { _id: unknown; count: number }) => [String(row._id), Number(row.count) || 0])
+        );
+
+        const employees = staffUsers.map((u) =>
+            mapEmployeeUserToDto(u as unknown as Record<string, any>, openCountMap.get(String(u._id)) || 0)
+        );
+        return { employees, error: null };
+    } catch (err) {
+        return { employees: [], error: err instanceof Error ? err.message : 'Failed to load employees' };
+    }
+}
+
+export async function createAdminEmployee(rawInput: CreateEmployeeInput): Promise<{
+    success: boolean;
+    employee?: AdminEmployeeDto;
+    credentials?: { username: string; password: string; email: string };
+    error?: string;
+}> {
+    await connectToDatabase();
+    try {
+        const admin = await assertAdmin('admin:employees_manage');
+        const cleanInput = sanitizeNoSql(rawInput);
+
+        const fullName = String(cleanInput.fullName || '').trim();
+        const post = String(cleanInput.post || '').trim() || 'Fulfillment Executive';
+        const department = String(cleanInput.department || '').trim() || 'Operations';
+        const phone = cleanInput.phone ? String(cleanInput.phone).trim() : null;
+        const orderCapacity = Math.max(1, Math.min(500, Number(cleanInput.orderCapacity) || 50));
+        const permissions = sanitizeStaffPermissions(cleanInput.permissions);
+
+        if (admin.role === 'staff') {
+            const unheld = permissions.filter((p) => !admin.permissions.includes(p));
+            if (unheld.length > 0) {
+                return { success: false, error: 'You cannot assign permissions you do not hold yourself.' };
+            }
+        }
+
+        if (fullName.length < 2) {
+            return { success: false, error: 'Employee name must be at least 2 characters.' };
+        }
+
+        const existingUsers = await User.find({ username: { $ne: null } }).select('username').lean();
+        const baseUsername = generateBaseUsername(fullName);
+        const username = resolveUniqueUsername(
+            baseUsername,
+            existingUsers.map((u) => String((u as { username?: string | null }).username || ''))
+        );
+
+        let email = cleanInput.email ? String(cleanInput.email).trim().toLowerCase() : '';
+        if (!email) {
+            email = `${username}@staff.valleycentia.local`;
+        }
+        const emailExists = await User.findOne({ email }).select('_id').lean();
+        if (emailExists) {
+            return { success: false, error: `An account with email "${email}" already exists.` };
+        }
+
+        const staffCount = await User.countDocuments({ role: 'staff' });
+        const employeeCode = `EMP-${1001 + staffCount}`;
+        const rawSixDigitPassword = generateRandomSixDigitPassword();
+
+        const created = await User.create({
+            email,
+            username,
+            password: rawSixDigitPassword,
+            fullName,
+            displayName: fullName,
+            phone,
+            role: 'staff',
+            status: 'active',
+            permissions,
+            isEmailVerified: true,
+            provider: 'credentials',
+            employeeProfile: {
+                employeeCode,
+                post,
+                department,
+                orderCapacity,
+                mustChangePassword: true,
+                passwordChangedAt: null,
+                createdBy: admin.email || admin.id,
+            },
+        });
+
+        await OmsAgent.findOneAndUpdate(
+            { userId: created._id },
+            {
+                $set: {
+                    userId: created._id,
+                    name: fullName,
+                    email,
+                    username,
+                    post,
+                    active: true,
+                    capacity: orderCapacity,
+                },
+                $setOnInsert: {
+                    lastAssignedAt: new Date(),
+                },
+            },
+            { upsert: true, new: true }
+        );
+
+        await AuditLog.create({
+            tableName: 'users',
+            recordId: String(created._id),
+            action: 'INSERT',
+            newData: { role: 'staff', username, post, department, permissions },
+            performedBy: admin.id,
+            performedAt: new Date(),
+        });
+
+        await notifyOmsPanel(['orders']).catch(() => {});
+        revalidatePath('/admin/employees');
+
+        return {
+            success: true,
+            employee: mapEmployeeUserToDto(created.toObject() as unknown as Record<string, any>, 0),
+            credentials: {
+                username,
+                password: rawSixDigitPassword,
+                email,
+            },
+        };
+    } catch (err) {
+        return {
+            success: false,
+            error: err instanceof Error ? err.message : 'Failed to create employee',
+        };
+    }
+}
+
+export async function updateAdminEmployee(
+    employeeId: string,
+    rawInput: UpdateEmployeeInput
+): Promise<{ success: boolean; employee?: AdminEmployeeDto; error?: string }> {
+    await connectToDatabase();
+    try {
+        const admin = await assertAdmin('admin:employees_manage');
+        if (!isValidMongoId(employeeId)) {
+            return { success: false, error: 'Invalid employee ID' };
+        }
+        const cleanInput = sanitizeNoSql(rawInput);
+
+        const user = await User.findOne({ _id: employeeId, role: 'staff' });
+        if (!user) {
+            return { success: false, error: 'Employee account not found' };
+        }
+
+        if (typeof cleanInput.fullName === 'string' && cleanInput.fullName.trim().length >= 2) {
+            const cleanName = cleanInput.fullName.trim();
+            user.fullName = cleanName;
+            user.displayName = cleanName;
+        }
+        if (cleanInput.phone !== undefined) {
+            user.phone = cleanInput.phone ? String(cleanInput.phone).trim() : null;
+        }
+        if (typeof cleanInput.email === 'string' && cleanInput.email.trim()) {
+            const nextEmail = cleanInput.email.trim().toLowerCase();
+            if (nextEmail !== user.email) {
+                const dup = await User.findOne({ email: nextEmail, _id: { $ne: user._id } }).select('_id').lean();
+                if (dup) {
+                    return { success: false, error: `Email "${nextEmail}" is already in use.` };
+                }
+                user.email = nextEmail;
+            }
+        }
+        if (Array.isArray(cleanInput.permissions)) {
+            const nextPerms = sanitizeStaffPermissions(cleanInput.permissions);
+            if (admin.role === 'staff') {
+                const unheld = nextPerms.filter((p) => !admin.permissions.includes(p));
+                if (unheld.length > 0) {
+                    return { success: false, error: 'You cannot assign permissions you do not hold yourself.' };
+                }
+            }
+            user.permissions = nextPerms;
+        }
+        if (cleanInput.status === 'active' || cleanInput.status === 'suspended') {
+            user.status = cleanInput.status;
+        }
+
+        const currentProfile = user.employeeProfile || {};
+        user.employeeProfile = {
+            employeeCode: currentProfile.employeeCode || null,
+            post: typeof cleanInput.post === 'string' && cleanInput.post.trim()
+                ? cleanInput.post.trim()
+                : (currentProfile.post || 'Fulfillment Executive'),
+            department: typeof cleanInput.department === 'string' && cleanInput.department.trim()
+                ? cleanInput.department.trim()
+                : (currentProfile.department || 'Operations'),
+            orderCapacity: cleanInput.orderCapacity !== undefined
+                ? Math.max(1, Math.min(500, Number(cleanInput.orderCapacity) || 50))
+                : (currentProfile.orderCapacity || 50),
+            mustChangePassword: Boolean(currentProfile.mustChangePassword),
+            passwordChangedAt: currentProfile.passwordChangedAt || null,
+            createdBy: currentProfile.createdBy || null,
+        };
+
+        await user.save();
+
+        await OmsAgent.findOneAndUpdate(
+            { userId: user._id },
+            {
+                $set: {
+                    name: user.fullName || user.username || user.email,
+                    email: user.email,
+                    username: user.username || null,
+                    post: user.employeeProfile.post || null,
+                    active: user.status === 'active',
+                    capacity: user.employeeProfile.orderCapacity || 50,
+                },
+                $setOnInsert: {
+                    lastAssignedAt: new Date(),
+                },
+            },
+            { upsert: true }
+        );
+
+        await AuditLog.create({
+            tableName: 'users',
+            recordId: String(user._id),
+            action: 'UPDATE',
+            newData: {
+                fullName: user.fullName,
+                post: user.employeeProfile.post,
+                status: user.status,
+                permissions: user.permissions,
+            },
+            performedBy: admin.id,
+            performedAt: new Date(),
+        });
+
+        await notifyOmsPanel(['orders']).catch(() => {});
+        revalidatePath('/admin/employees');
+
+        const openCount = await Order.countDocuments({
+            isDeleted: { $ne: true },
+            'assignedTo.userId': user._id,
+            status: { $in: EMPLOYEE_OPEN_ORDER_STATUSES },
+        });
+
+        return {
+            success: true,
+            employee: mapEmployeeUserToDto(user.toObject() as unknown as Record<string, any>, openCount),
+        };
+    } catch (err) {
+        return {
+            success: false,
+            error: err instanceof Error ? err.message : 'Failed to update employee',
+        };
+    }
+}
+
+export async function resetAdminEmployeePassword(employeeId: string): Promise<{
+    success: boolean;
+    username?: string;
+    password?: string;
+    email?: string;
+    error?: string;
+}> {
+    await connectToDatabase();
+    try {
+        const admin = await assertAdmin('admin:employees_manage');
+        if (!isValidMongoId(employeeId)) {
+            return { success: false, error: 'Invalid employee ID' };
+        }
+        const user = await User.findOne({ _id: employeeId, role: 'staff' }).select('+password');
+        if (!user) {
+            return { success: false, error: 'Employee account not found' };
+        }
+
+        const newSixDigit = generateRandomSixDigitPassword();
+        user.password = newSixDigit;
+        user.employeeProfile = {
+            ...(user.employeeProfile || {}),
+            mustChangePassword: true,
+            passwordChangedAt: null,
+        };
+        await user.save();
+
+        await AuditLog.create({
+            tableName: 'users',
+            recordId: String(user._id),
+            action: 'UPDATE',
+            newData: { resetPassword: true, username: user.username },
+            performedBy: admin.id,
+            performedAt: new Date(),
+        });
+
+        revalidatePath('/admin/employees');
+        return {
+            success: true,
+            username: user.username || user.email,
+            password: newSixDigit,
+            email: user.email,
+        };
+    } catch (err) {
+        return {
+            success: false,
+            error: err instanceof Error ? err.message : 'Failed to reset password',
+        };
+    }
+}
+
+export async function toggleAdminEmployeeStatus(
+    employeeId: string,
+    status: 'active' | 'suspended'
+): Promise<{ success: boolean; error?: string }> {
+    await connectToDatabase();
+    try {
+        const admin = await assertAdmin('admin:employees_manage');
+        if (!isValidMongoId(employeeId)) {
+            return { success: false, error: 'Invalid employee ID' };
+        }
+        const user = await User.findOne({ _id: employeeId, role: 'staff' });
+        if (!user) {
+            return { success: false, error: 'Employee account not found' };
+        }
+
+        user.status = status;
+        user.statusHistory.push({
+            status,
+            note: status === 'suspended' ? 'Suspended by admin via Employee Management' : 'Re-activated by admin',
+            changedBy: admin.id,
+            createdAt: new Date(),
+        });
+        await user.save();
+
+        await OmsAgent.updateOne({ userId: user._id }, { $set: { active: status === 'active' } });
+
+        await AuditLog.create({
+            tableName: 'users',
+            recordId: String(user._id),
+            action: status === 'suspended' ? 'SUSPEND' : 'ACTIVATE',
+            newData: { status },
+            performedBy: admin.id,
+            performedAt: new Date(),
+        });
+
+        await notifyOmsPanel(['orders']).catch(() => {});
+        revalidatePath('/admin/employees');
+        return { success: true };
+    } catch (err) {
+        return {
+            success: false,
+            error: err instanceof Error ? err.message : 'Failed to update employee status',
+        };
+    }
 }

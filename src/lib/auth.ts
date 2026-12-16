@@ -3,37 +3,44 @@ import CredentialsProvider from 'next-auth/providers/credentials';
 import connectToDatabase from '@/lib/mongodb';
 import User from '@/lib/models/User';
 import { isUserAdmin } from '@/lib/authUtils';
+import { hasAdminPanelAccess, sanitizeStaffPermissions } from '@/lib/staffPermissions';
 
 export const authOptions: AuthOptions = {
     providers: [
-        // Email + Password
+        // Email or Username + Password
         CredentialsProvider({
             name: 'credentials',
             credentials: {
-                email: { label: 'Email', type: 'email' },
+                email: { label: 'Username or Email', type: 'text' },
                 password: { label: 'Password', type: 'password' },
             },
             async authorize(credentials) {
-                const normalizedEmail = credentials?.email?.trim().toLowerCase();
-                if (!normalizedEmail || !credentials?.password) {
-                    throw new Error('Please enter email and password');
+                const rawIdentifier = credentials?.email?.trim().toLowerCase() || '';
+                const identifier = rawIdentifier.replace(/^@/, '');
+                if (!identifier || !credentials?.password) {
+                    throw new Error('Please enter username or email and password');
                 }
 
                 await connectToDatabase();
 
                 // Need to explicitly select password since it's excluded by default
-                const user = await User.findOne({ email: normalizedEmail }).select('+password');
+                const query = identifier.includes('@') ? { email: identifier } : { username: identifier };
+                const user = await User.findOne(query).select('+password');
 
                 if (!user) {
-                    throw new Error('No account found with this email');
+                    throw new Error('No account found with that username or email');
                 }
 
                 if (user.status === 'suspended') {
                     throw new Error('This account has been suspended.');
                 }
 
-                if (!isUserAdmin({ userId: user._id.toString(), email: user.email, role: user.role })) {
-                    throw new Error('Access denied. Only administrators can access this panel.');
+                const isFullAdmin = isUserAdmin({ userId: user._id.toString(), email: user.email, role: user.role });
+                const userRole = (user.role || 'customer').toLowerCase();
+                const isAuthorizedStaff = userRole === 'staff' && hasAdminPanelAccess(user.permissions);
+
+                if (!isFullAdmin && !isAuthorizedStaff) {
+                    throw new Error('Access denied. You do not have permission to access this panel.');
                 }
 
                 if (!user.password) {
@@ -48,7 +55,7 @@ export const authOptions: AuthOptions = {
                 return {
                     id: user._id.toString(),
                     email: user.email,
-                    name: user.fullName || user.displayName || user.email,
+                    name: user.fullName || user.displayName || user.username || user.email,
                     image: user.avatarUrl,
                 };
             },
@@ -134,7 +141,9 @@ export const authOptions: AuthOptions = {
                     return false;
                 }
 
-                if (!isUserAdmin({ userId: existingUser._id.toString(), email: existingUser.email, role: existingUser.role })) {
+                const isFullAdmin = isUserAdmin({ userId: existingUser._id.toString(), email: existingUser.email, role: existingUser.role });
+                const isAuthorizedStaff = (existingUser.role || '').toLowerCase() === 'staff' && hasAdminPanelAccess(existingUser.permissions);
+                if (!isFullAdmin && !isAuthorizedStaff) {
                     return false;
                 }
 
@@ -160,14 +169,32 @@ export const authOptions: AuthOptions = {
                 }
             }
 
-            // Fetch role/status from database (cached in token, refreshed on update trigger)
-            if (token.userId && (!token.role || trigger === 'update')) {
+            // Fetch role/status/permissions from database (always refresh live for staff/revoked accounts)
+            if (token.userId && (!token.role || trigger === 'update' || token.role === 'staff' || token.role === 'revoked')) {
                 await connectToDatabase();
-                const dbUser = await User.findById(token.userId).select('role status fullName displayName avatarUrl createdAt').lean();
+                const dbUser = await User.findById(token.userId)
+                    .select('role status permissions username employeeProfile fullName displayName avatarUrl createdAt')
+                    .lean();
                 if (!dbUser || dbUser.status === 'suspended') {
                     token.role = 'suspended';
+                    token.permissions = [];
                 } else {
-                    token.role = (dbUser.role || 'customer').toLowerCase();
+                    const normalizedRole = (dbUser.role || 'customer').toLowerCase();
+                    if (normalizedRole === 'staff') {
+                        const cleanPerms = sanitizeStaffPermissions(dbUser.permissions);
+                        if (!hasAdminPanelAccess(cleanPerms)) {
+                            token.role = 'revoked';
+                            token.permissions = [];
+                        } else {
+                            token.role = 'staff';
+                            token.permissions = cleanPerms;
+                        }
+                    } else {
+                        token.role = normalizedRole;
+                        token.permissions = [];
+                    }
+                    token.username = dbUser.username || null;
+                    token.post = dbUser.employeeProfile?.post || null;
                     token.fullName = dbUser.fullName;
                     token.displayName = dbUser.displayName;
                     token.avatarUrl = dbUser.avatarUrl;
@@ -182,6 +209,9 @@ export const authOptions: AuthOptions = {
             if (session.user) {
                 (session.user as Record<string, unknown>).id = token.userId as string;
                 (session.user as Record<string, unknown>).role = (token.role as string) || 'customer';
+                (session.user as Record<string, unknown>).permissions = Array.isArray(token.permissions) ? token.permissions : [];
+                (session.user as Record<string, unknown>).username = token.username || null;
+                (session.user as Record<string, unknown>).post = token.post || null;
                 (session.user as Record<string, unknown>).fullName = token.fullName || null;
                 (session.user as Record<string, unknown>).displayName = token.displayName || null;
                 (session.user as Record<string, unknown>).avatarUrl = token.avatarUrl || null;
